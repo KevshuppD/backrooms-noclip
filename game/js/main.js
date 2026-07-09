@@ -1,7 +1,7 @@
 // Arranque: input, bucle de animación y pantalla de título.
 (function () {
   // versión visible del juego (Ajustes); súbela con cada tanda de cambios
-  window.VERSION_JUEGO = 'v25';
+  window.VERSION_JUEGO = 'v25.3';
   const world = Game.world;
   world.data = window.GAME_DATA;
 
@@ -38,6 +38,15 @@
     ArrowRight: [1, 0], KeyD: [1, 0],
   };
 
+  // v22: conjunto de teclas de movimiento PULSADAS (keydown/keyup); el vector
+  // de input se calcula en cada frame del bucle — movimiento libre y suave
+  const teclas = new Set();
+  document.addEventListener('keyup', (ev) => teclas.delete(ev.code));
+  window.addEventListener('blur', () => {
+    teclas.clear();
+    if (world.online && window.Net) Net.parar();
+  });
+
   // el audio se desbloquea con el primer gesto (política de los navegadores)
   document.addEventListener('keydown', () => Sfx.unlock(), { once: true });
   document.addEventListener('click', () => Sfx.unlock(), { once: true });
@@ -55,7 +64,7 @@
   }
 
   // ---------- opciones persistentes (v16) ----------
-  window.OPTS = { dado: true };
+  window.OPTS = { dado: true, camaraModo: 'arrastrar', camaraInvertir: false, camaraSens: 100 };
   try { Object.assign(window.OPTS, JSON.parse(localStorage.getItem('backrooms-opts')) || {}); }
   catch (e) { /* opciones corruptas: valores por defecto */ }
   const optDado = document.getElementById('opt-dado');
@@ -64,6 +73,41 @@
     OPTS.dado = optDado.checked;
     try { localStorage.setItem('backrooms-opts', JSON.stringify(OPTS)); } catch (e) {}
   };
+
+  const optCamaraModo = document.getElementById('opt-camara-modo');
+  if (optCamaraModo) {
+    optCamaraModo.value = OPTS.camaraModo || 'arrastrar';
+    optCamaraModo.onchange = () => {
+      OPTS.camaraModo = optCamaraModo.value;
+      try { localStorage.setItem('backrooms-opts', JSON.stringify(OPTS)); } catch (e) {}
+      if (OPTS.camaraModo !== 'libre' && document.pointerLockElement) {
+        document.exitPointerLock();
+      }
+    };
+  }
+
+  const optCamaraInvertir = document.getElementById('opt-camara-invertir');
+  if (optCamaraInvertir) {
+    optCamaraInvertir.checked = !!OPTS.camaraInvertir;
+    optCamaraInvertir.onchange = () => {
+      OPTS.camaraInvertir = optCamaraInvertir.checked;
+      try { localStorage.setItem('backrooms-opts', JSON.stringify(OPTS)); } catch (e) {}
+    };
+  }
+
+  const optCamaraSens = document.getElementById('opt-camara-sens');
+  const optCamaraSensV = document.getElementById('opt-camara-sens-v');
+  if (optCamaraSens) {
+    optCamaraSens.value = OPTS.camaraSens !== undefined ? OPTS.camaraSens : 100;
+    if (optCamaraSensV) optCamaraSensV.textContent = optCamaraSens.value + '%';
+    optCamaraSens.oninput = () => {
+      OPTS.camaraSens = parseInt(optCamaraSens.value, 10);
+      if (optCamaraSensV) optCamaraSensV.textContent = OPTS.camaraSens + '%';
+    };
+    optCamaraSens.onchange = () => {
+      try { localStorage.setItem('backrooms-opts', JSON.stringify(OPTS)); } catch (e) {}
+    };
+  }
 
   // ---------- menú de ajustes de sonido ----------
   const sndMenu = document.getElementById('sound-menu');
@@ -136,31 +180,80 @@
     document.body.classList.toggle('fs', fs);
   }
   document.addEventListener('fullscreenchange', () => {
-    btnFs.textContent = document.fullscreenElement
+    const isFullscreen = !!document.fullscreenElement;
+    btnFs.textContent = isFullscreen
       ? 'Salir de pantalla completa' : 'Pantalla completa';
     ajustarLienzo();
+
+    // Habilitar Keyboard Lock para capturar la tecla Escape (exige mantener pulsado ESC para salir)
+    if (isFullscreen) {
+      if (navigator.keyboard && navigator.keyboard.lock) {
+        navigator.keyboard.lock(['Escape']).catch((e) => {
+          console.warn('Keyboard lock failed:', e);
+        });
+      }
+    } else {
+      if (navigator.keyboard && navigator.keyboard.unlock) {
+        navigator.keyboard.unlock();
+      }
+    }
   });
   window.addEventListener('resize', () => { if (document.fullscreenElement) ajustarLienzo(); });
 
-  // ---------- cámara libre con el RATÓN (v25, online 3ªP): mantener y arrastrar ----------
+  // ---------- cámara libre con el RATÓN (v25, online 3ªP) ----------
   {
     const wrap = document.getElementById('game-wrap');
     let arrastre = null;
+    let justLocked = false;
     wrap.addEventListener('contextmenu', (ev) => ev.preventDefault());
     wrap.addEventListener('mousedown', (ev) => {
       if (!world.online || !use3D || Render3D.modo !== 'tercera') return;
-      if (ev.target.closest('button, input, select, #backpack-panel, #log-panel')) return;
-      arrastre = ev.clientX;
-      wrap.classList.add('orbitando');
+      if (world.busy) return;
+      if (ev.target.closest('button, input, select, #backpack-panel, #log-panel, #journal-panel, #codex-panel, #sound-menu, .choice-modal, .modal-box')) return;
+      
+      const modo = window.OPTS.camaraModo || 'arrastrar';
+      if (modo === 'libre') {
+        if (document.pointerLockElement !== wrap) {
+          wrap.requestPointerLock();
+        }
+      } else {
+        arrastre = ev.clientX;
+        wrap.classList.add('orbitando');
+      }
     });
     window.addEventListener('mousemove', (ev) => {
-      if (arrastre === null) return;
-      Render3D.orbita((ev.clientX - arrastre) * 0.0085);
-      arrastre = ev.clientX;
+      if (!world.online || !use3D || Render3D.modo !== 'tercera') return;
+      
+      const modo = window.OPTS.camaraModo || 'arrastrar';
+      const factor = window.OPTS.camaraInvertir ? 1 : -1;
+      const sensMult = (window.OPTS.camaraSens !== undefined ? window.OPTS.camaraSens : 100) / 100;
+      
+      if (modo === 'libre' && document.pointerLockElement === wrap) {
+        if (justLocked) {
+          justLocked = false;
+          return;
+        }
+        const dx = ev.movementX || 0;
+        if (Math.abs(dx) > 200) return; // ignora saltos de teletransporte anómalos del cursor
+        Render3D.orbita(factor * dx * 0.0035 * sensMult);
+      } else if (modo === 'arrastrar' && arrastre !== null) {
+        Render3D.orbita(factor * (ev.clientX - arrastre) * 0.0085 * sensMult);
+        arrastre = ev.clientX;
+      }
     });
     window.addEventListener('mouseup', () => {
       arrastre = null;
       wrap.classList.remove('orbitando');
+    });
+    document.addEventListener('pointerlockchange', () => {
+      if (document.pointerLockElement === wrap) {
+        justLocked = true;
+      } else {
+        arrastre = null;
+        wrap.classList.remove('orbitando');
+        teclas.clear();
+        if (world.online && window.Net) Net.parar();
+      }
     });
   }
 
@@ -240,15 +333,6 @@
   const btnSndTitle = document.getElementById('btn-sound-menu-title');
   if (btnSndTitle) btnSndTitle.onclick = abrirSndMenu;
 
-  // v22: conjunto de teclas de movimiento PULSADAS (keydown/keyup); el vector
-  // de input se calcula en cada frame del bucle — movimiento libre y suave
-  const teclas = new Set();
-  document.addEventListener('keyup', (ev) => teclas.delete(ev.code));
-  window.addEventListener('blur', () => {
-    teclas.clear();
-    if (world.online && window.Net) Net.parar();
-  });
-
   let lastStepT = 0; // mantener pulsado = velocidad CONSTANTE (v16)
   document.addEventListener('keydown', (ev) => {
     if (!world.level || world.over) return;
@@ -264,6 +348,7 @@
         teclas.add(ev.code);
       } else if (ev.code === 'KeyT' || ev.code === 'Enter') {
         ev.preventDefault();
+        if (document.pointerLockElement) document.exitPointerLock();
         Net.abrirChat();
       } else if (ev.code === 'Space') {
         ev.preventDefault();
@@ -273,11 +358,24 @@
         else Render3D.rotar(ev.code === 'KeyQ' ? 1 : -1);
       } else if (ev.code === 'KeyF') Net.luzToggle();
       else if (/^Digit[1-6]$/.test(ev.code)) Game.useItem(parseInt(ev.code.slice(5), 10) - 1);
-      else if (ev.code === 'KeyB') world.ui.toggleBackpack();
-      else if (ev.code === 'KeyL') world.ui.toggleLog();
-      else if (ev.code === 'KeyC') world.ui.toggleCodex();
-      else if (ev.code === 'KeyM' || ev.code === 'KeyN') Minimap.toggleBig();
-      else if (ev.code === 'Escape') {
+      else if (ev.code === 'KeyB') {
+        if (document.pointerLockElement) document.exitPointerLock();
+        world.ui.toggleBackpack();
+      } else if (ev.code === 'KeyL') {
+        if (document.pointerLockElement) document.exitPointerLock();
+        world.ui.toggleLog();
+      } else if (ev.code === 'KeyC') {
+        if (document.pointerLockElement) document.exitPointerLock();
+        world.ui.toggleCodex();
+      } else if (ev.code === 'KeyM' || ev.code === 'KeyN') {
+        if (document.pointerLockElement) document.exitPointerLock();
+        Minimap.toggleBig();
+      } else if (ev.code === 'Escape') {
+        if (ev.repeat) return;
+        if (document.pointerLockElement) {
+          document.exitPointerLock();
+          return;
+        }
         if (Minimap.visible) Minimap.toggleBig(false);
         else if (document.getElementById('backpack-panel').style.display !== 'none') world.ui.toggleBackpack(false);
         else if (sndMenu.style.display !== 'none') cerrarSndMenu();
@@ -335,13 +433,33 @@
     } else if (ev.code === 'KeyX') Game.wait();
     else if (ev.code === 'KeyF') Game.toggleLuz();
     else if (ev.code === 'KeyG') Game.noclip();
-    else if (ev.code === 'KeyB') world.ui.toggleBackpack();
-    else if (ev.code === 'KeyL') world.ui.toggleLog();
-    else if (ev.code === 'KeyJ') world.ui.toggleJournal();
-    else if (ev.code === 'KeyC') world.ui.toggleCodex();
-    else if (ev.code === 'KeyM' || ev.code === 'KeyN') Minimap.toggleBig();
+    else if (ev.code === 'KeyB') {
+      if (document.pointerLockElement) document.exitPointerLock();
+      world.ui.toggleBackpack();
+    }
+    else if (ev.code === 'KeyL') {
+      if (document.pointerLockElement) document.exitPointerLock();
+      world.ui.toggleLog();
+    }
+    else if (ev.code === 'KeyJ') {
+      if (document.pointerLockElement) document.exitPointerLock();
+      world.ui.toggleJournal();
+    }
+    else if (ev.code === 'KeyC') {
+      if (document.pointerLockElement) document.exitPointerLock();
+      world.ui.toggleCodex();
+    }
+    else if (ev.code === 'KeyM' || ev.code === 'KeyN') {
+      if (document.pointerLockElement) document.exitPointerLock();
+      Minimap.toggleBig();
+    }
     else if (ev.code === 'Escape') {
+      if (ev.repeat) return;
       // ESC: cierra lo que esté abierto; si no hay nada, abre/cierra Ajustes
+      if (document.pointerLockElement) {
+        document.exitPointerLock();
+        return;
+      }
       if (Minimap.visible) Minimap.toggleBig(false);
       else if (document.getElementById('backpack-panel').style.display !== 'none') world.ui.toggleBackpack(false);
       else if (sndMenu.style.display !== 'none') cerrarSndMenu();
